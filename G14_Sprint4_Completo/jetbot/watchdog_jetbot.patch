@@ -1,0 +1,88 @@
+--- a/include/jetbot_pro_ros2/jetbot.hpp
++++ b/include/jetbot_pro_ros2/jetbot.hpp
+@@ -19,6 +19,7 @@
+ // #include "jetbot_pro/pidConfig.h"
+ #include <libserialport.h>
+ #include <rclcpp/time.hpp>
++#include <chrono>
+ #include <iostream>
+ #include <math.h>
+ // #include <boost/asio.hpp>
+@@ -65,7 +66,7 @@
+         Motion velocity;
+ 
+         rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr cmd_sub;
+-        rclcpp::Time cmd_time;
++        std::chrono::steady_clock::time_point cmd_time;
+         rclcpp::TimerBase::SharedPtr timer_base;
+         std::shared_ptr<std::thread> thread_;
+ 
+--- a/src/jetbot.cpp
++++ b/src/jetbot.cpp
+@@ -1,8 +1,14 @@
+ #include "jetbot_pro_ros2/jetbot.hpp"
++#include <cmath>
+ 
+ using std::placeholders::_1;
+ using namespace std::chrono_literals;
+ using namespace jetbot_pro;
++
++namespace
++{
++constexpr auto command_timeout = 300ms;
++}
+ 
+ JetBot::JetBot() : Node("jetbot")
+ {
+@@ -24,8 +30,14 @@
+     check(sp_set_flowcontrol(sp, SP_FLOWCONTROL_NONE));
+ 
+     //Create Subscriber
+-    this->cmd_sub = this->create_subscription<geometry_msgs::msg::Twist>("cmd_vel", 10, std::bind(&JetBot::cmd_callback, this, _1));
++    this->cmd_sub = this->create_subscription<geometry_msgs::msg::Twist>("cmd_vel", 1, std::bind(&JetBot::cmd_callback, this, _1));
+     this->velocity = {0.0, 0.0, 0.0};
++    this->cmd_time = std::chrono::steady_clock::now();
++
++    rcl_interfaces::msg::ParameterDescriptor watchdog_descriptor;
++    watchdog_descriptor.read_only = true;
++    watchdog_descriptor.description = "Timeout de cmd_vel separado del puerto serie, con reloj monotono.";
++    this->declare_parameter("g14_cmd_watchdog_ms", static_cast<int>(command_timeout.count()), watchdog_descriptor);
+     
+     //set pid dynamic_reconfigure
+     rcl_interfaces::msg::ParameterDescriptor pid_descriptor;
+@@ -47,17 +59,13 @@
+ void JetBot::base_callback()
+ {
+     //send once velocity to robot base every 0.02
+-    auto current_time = this->get_clock()->now();
+-    // if((current_time - last_time).toSec() > 0.02){
+-    // last_time = current_time;
+-    if((current_time.seconds() - this->cmd_time.seconds()) > sp_timeout)
++    if (std::chrono::steady_clock::now() - this->cmd_time >= command_timeout)
+     {
+         this->velocity.x = 0.0;
+         this->velocity.y = 0.0;
+         this->velocity.yaw = 0.0;
+     }
+     SetVelocity(this->velocity.x,this->velocity.y,this->velocity.yaw);
+-    // }
+     
+     // pidConfig_callback
+     this->get_parameter("kp", pid_config.kp);
+@@ -69,10 +77,15 @@
+ /* cmd_vel Subscriber callback function*/
+ void JetBot::cmd_callback(const geometry_msgs::msg::Twist::SharedPtr msg)
+ {
++    if (!std::isfinite(msg->linear.x) || !std::isfinite(msg->angular.z))
++    {
++        this->velocity = {0.0, 0.0, 0.0};
++        return;
++    }
+     this->velocity.x = msg->linear.x;
+     this->velocity.y = msg->linear.x;
+     this->velocity.yaw = msg->angular.z;
+-    this->cmd_time = this->get_clock()->now();
++    this->cmd_time = std::chrono::steady_clock::now();
+ }
+ 
+ //serial port receiving task
